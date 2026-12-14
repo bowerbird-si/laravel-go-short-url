@@ -13,6 +13,9 @@ import (
 type Store interface {
 	// Create inserts a link, filling in missing ID and timestamps. A duplicate URLKey returns ErrKeyExists.
 	Create(ctx context.Context, record *ShortURL) error
+	// FindByID returns a link by primary key, supporting PHP's ShortURLVisit::shortURL relationship.
+	// Missing IDs return ErrNotFound.
+	FindByID(ctx context.Context, id int64) (*ShortURL, error)
 	// FindByKey implements PHP's ShortURL::findByKey. Missing keys return ErrNotFound.
 	FindByKey(ctx context.Context, key string) (*ShortURL, error)
 	// FindByDestinationURL implements PHP's ShortURL::findByDestinationURL.
@@ -77,6 +80,22 @@ func (s *MemoryStore) Create(ctx context.Context, record *ShortURL) error {
 	s.ids[stored.ID] = struct{}{}
 	*record = cloneURL(stored)
 	return nil
+}
+
+// FindByID returns a detached copy by primary key, supporting PHP's ShortURLVisit::shortURL relationship.
+func (s *MemoryStore) FindByID(ctx context.Context, id int64) (*ShortURL, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, record := range s.urls {
+		if record.ID == id {
+			found := cloneURL(record)
+			return &found, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 
 // FindByKey returns a detached copy, as in PHP's ShortURL::findByKey.

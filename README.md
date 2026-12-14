@@ -91,11 +91,11 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-short-url/blob/main/d
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-short-url` | none | — | — | 1.27 |
+| `github.com/bowerbird-si/laravel-go-short-url` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-23 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+37 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
