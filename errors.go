@@ -11,6 +11,8 @@ var (
 	ErrMissingDestinationURL = errors.New("shorturl: missing destination URL")
 	// ErrInvalidDestinationURL reports a rejected destination, as in PHP's Builder::destinationUrl.
 	ErrInvalidDestinationURL = errors.New("shorturl: invalid destination URL")
+	// ErrInvalidQuery reports malformed or oversized input to PHP's ShortURLController::forwardQueryParams.
+	ErrInvalidQuery = errors.New("shorturl: invalid forwarded query")
 	// ErrInvalidRedirectStatusCode reports a status outside the range accepted by PHP's Builder::redirectStatusCode.
 	ErrInvalidRedirectStatusCode = errors.New("shorturl: invalid redirect status code")
 	// ErrInvalidActivationTime reports an invalid time passed to Builder.ActivateAt (PHP Builder::activateAt).

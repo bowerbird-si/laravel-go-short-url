@@ -83,7 +83,10 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 - Unseeded keys use `crypto/rand` with unbiased rejection sampling and bounded collision retries. Explicit positive seeds use Hashids.
 - `NewBuilder`, `NewResolver`, and the Laravel package's `Register` always validate configuration.
 - HTTPS enforcement changes only the destination scheme. An embedded `http://` in the path or query is preserved.
-- Query forwarding inserts the incoming query before any fragment and preserves duplicate parameters.
+- Query forwarding inserts the incoming query before any fragment. Go preserves every occurrence of an incoming key such as `?x=1&x=2`. PHP's `Request::query()` keeps the last value.
+- The pure-Go `DefaultUserAgentDriver` handles major browser, OS, and device patterns and covers the eight PHP conformance fixtures. Supply a custom `shorturl.UserAgentDriver` if you need full `whichbrowser/parser` coverage.
+- Each `ToRecord()` call builds a fresh candidate without retaining a generated key on the builder. `Make()` generates and persists a key with collision retry for random keys.
+- `BeforeCreate` mutates typed `shorturl.ShortURL` fields, which are revalidated before insertion. PHP's callback can mutate arbitrary Eloquent attributes.
 - Single-use claims and visit inserts are atomic, including when visitor metadata tracking is disabled.
 - `ResetOptions` restores all builder options to configured defaults and clears callbacks, seeds, and pending validation errors.
 
@@ -100,7 +103,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-short-url/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-50 tests · 85 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+59 tests · 85 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

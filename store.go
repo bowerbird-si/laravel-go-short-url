@@ -28,8 +28,9 @@ type Store interface {
 	VisitCount(ctx context.Context, shortURLID int64) (int64, error)
 	// ClaimAndRecordVisit atomically checks availability and creates a visit, corresponding to
 	// PHP's Resolver::handleVisit. The callback runs inside the claim and must return a visit
-	// or an error. It must not call back into the store. A callback error aborts the claim.
-	ClaimAndRecordVisit(ctx context.Context, key string, now time.Time, buildVisit func(shortURL *ShortURL) (*ShortURLVisit, error)) (*ShortURL, *ShortURLVisit, error)
+	// or an error. The clock (time.Now when nil) is sampled after locking. Neither
+	// callback may call back into the store. A visit callback error aborts the claim.
+	ClaimAndRecordVisit(ctx context.Context, key string, clock func() time.Time, buildVisit func(shortURL *ShortURL, now time.Time) (*ShortURLVisit, error)) (*ShortURL, *ShortURLVisit, error)
 }
 
 // MemoryStore implements Store in memory. Its zero value is ready to use.
@@ -39,6 +40,7 @@ type MemoryStore struct {
 	urls      map[string]ShortURL
 	ids       map[int64]struct{}
 	visits    map[int64][]ShortURLVisit
+	consumed  map[int64]time.Time
 	nextURL   int64
 	nextVisit int64
 }
@@ -167,28 +169,34 @@ func (s *MemoryStore) VisitCount(ctx context.Context, shortURLID int64) (int64, 
 }
 
 // ClaimAndRecordVisit performs the access checks and visit insert of PHP's Resolver::handleVisit under one lock.
-func (s *MemoryStore) ClaimAndRecordVisit(ctx context.Context, key string, now time.Time, buildVisit func(*ShortURL) (*ShortURLVisit, error)) (*ShortURL, *ShortURLVisit, error) {
+func (s *MemoryStore) ClaimAndRecordVisit(ctx context.Context, key string, clock func() time.Time, buildVisit func(*ShortURL, time.Time) (*ShortURLVisit, error)) (*ShortURL, *ShortURLVisit, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	record, exists := s.urls[key]
-	switch {
-	case !exists:
+	if !exists {
 		return nil, nil, ErrNotFound
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock()
+	_, consumed := s.consumed[record.ID]
+	switch {
 	case now.Before(record.ActivatedAt):
 		return nil, nil, ErrNotActivated
 	case record.DeactivatedAt != nil && now.After(*record.DeactivatedAt):
 		return nil, nil, ErrDeactivated
-	case record.SingleUse && len(s.visits[record.ID]) > 0:
+	case record.SingleUse && (consumed || len(s.visits[record.ID]) > 0):
 		return nil, nil, ErrSingleUseExhausted
 	}
 	if buildVisit == nil {
 		return nil, nil, errors.New("shorturl: nil visit callback")
 	}
 	snapshot := cloneURL(record)
-	visit, err := buildVisit(&snapshot)
+	visit, err := buildVisit(&snapshot, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -207,6 +215,13 @@ func (s *MemoryStore) ClaimAndRecordVisit(ctx context.Context, key string, now t
 	if s.visits == nil {
 		s.visits = make(map[int64][]ShortURLVisit)
 	}
+	if record.SingleUse {
+		if s.consumed == nil {
+			s.consumed = make(map[int64]time.Time)
+		}
+		s.consumed[record.ID] = now
+	}
+	ApplyTrackingPolicy(record, &storedVisit)
 	s.visits[record.ID] = append(s.visits[record.ID], storedVisit)
 	resultURL := cloneURL(record)
 	resultVisit := cloneVisit(storedVisit)

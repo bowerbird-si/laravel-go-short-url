@@ -33,7 +33,7 @@ func (s *DBStore) Create(ctx context.Context, record *shorturl.ShortURL) error {
 		at := record.DeactivatedAt.UTC()
 		deactivated = &at
 	}
-	id, err := db.Table(urlsTable).InsertGetID(ctx, db.Values{
+	values := db.Values{
 		"destination_url":                record.DestinationURL,
 		"url_key":                        record.URLKey,
 		"default_short_url":              record.DefaultShortURL,
@@ -52,7 +52,18 @@ func (s *DBStore) Create(ctx context.Context, record *shorturl.ShortURL) error {
 		"deactivated_at":                 deactivated,
 		"created_at":                     created,
 		"updated_at":                     updated,
-	})
+	}
+	insert := func(ctx context.Context) (int64, error) {
+		return db.Table(urlsTable).InsertGetID(ctx, values)
+	}
+	var id int64
+	var err error
+	if db.InTransaction(ctx) {
+		// Isolate a duplicate-key error so collision retries can reuse the outer transaction.
+		id, err = db.TransactionValue(ctx, insert)
+	} else {
+		id, err = insert(ctx)
+	}
 	if db.FailureOf(err) == db.UniqueViolation {
 		return shorturl.ErrKeyExists
 	}
@@ -76,15 +87,20 @@ func (s *DBStore) FindByKey(ctx context.Context, key string) (*shorturl.ShortURL
 }
 
 func findURL(ctx context.Context, query *db.Query) (*shorturl.ShortURL, error) {
-	row, err := query.First[urlRow](ctx)
-	if db.IsNotFound(err) {
-		return nil, shorturl.ErrNotFound
-	}
+	row, err := findURLRow(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	record := row.record()
 	return &record, nil
+}
+
+func findURLRow(ctx context.Context, query *db.Query) (urlRow, error) {
+	row, err := query.First[urlRow](ctx)
+	if db.IsNotFound(err) {
+		return urlRow{}, shorturl.ErrNotFound
+	}
+	return row, err
 }
 
 // FindByDestinationURL returns matching links in ID order, as in PHP's ShortURL::findByDestinationURL.
@@ -143,18 +159,23 @@ func visitQuery(shortURLID int64) *db.Query {
 }
 
 // ClaimAndRecordVisit implements PHP's Resolver::handleVisit with atomic access checks and insertion.
-func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, now time.Time, buildVisit func(*shorturl.ShortURL) (*shorturl.ShortURLVisit, error)) (*shorturl.ShortURL, *shorturl.ShortURLVisit, error) {
+func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, clock func() time.Time, buildVisit func(*shorturl.ShortURL, time.Time) (*shorturl.ShortURLVisit, error)) (*shorturl.ShortURL, *shorturl.ShortURLVisit, error) {
 	ctx = databaseContext(ctx, s.Connection)
+	if clock == nil {
+		clock = time.Now
+	}
 	var record *shorturl.ShortURL
 	var visit shorturl.ShortURLVisit
 	err := db.Transaction(ctx, func(ctx context.Context) error {
 		// SQLite's Laravel driver starts an immediate transaction, which
 		// locks out other writers before these reads.
-		var err error
-		record, err = findURL(ctx, whereURL(ctx, "url_key", key).LockForUpdate())
+		row, err := findURLRow(ctx, whereURL(ctx, "url_key", key).LockForUpdate())
 		if err != nil {
-			return err
+			return claimWriteError(err)
 		}
+		now := clock()
+		link := row.record()
+		record = &link
 		switch {
 		case now.Before(record.ActivatedAt):
 			return shorturl.ErrNotActivated
@@ -162,13 +183,26 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, now time.
 			return shorturl.ErrDeactivated
 		}
 		if record.SingleUse {
-			// A locking count reads current rows even if a MySQL caller
-			// already established a repeatable-read snapshot.
+			if row.ConsumedAt != nil {
+				return shorturl.ErrSingleUseExhausted
+			}
+			// Honor visits recorded before consumed_at was set. The locking
+			// count reads current rows under MySQL repeatable read.
 			count, err := visitQuery(record.ID).LockForUpdate().Count(ctx)
 			if err != nil {
 				return err
 			}
 			if count > 0 {
+				return shorturl.ErrSingleUseExhausted
+			}
+			// Changing the locked parent row also invalidates a concurrent
+			// PostgreSQL repeatable-read snapshot of the unconsumed link.
+			updated, err := db.Table(urlsTable).Where("id", "=", record.ID).WhereNull("consumed_at").
+				Update(ctx, db.Values{"consumed_at": now.UTC()})
+			if err != nil {
+				return claimWriteError(err)
+			}
+			if updated != 1 {
 				return shorturl.ErrSingleUseExhausted
 			}
 		}
@@ -180,7 +214,7 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, now time.
 			at := *record.DeactivatedAt
 			snapshot.DeactivatedAt = &at
 		}
-		built, err := buildVisit(&snapshot)
+		built, err := buildVisit(&snapshot, now)
 		if err != nil {
 			return err
 		}
@@ -189,12 +223,22 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, now time.
 		}
 		visit = *built
 		visit.ShortURLID = record.ID
+		shorturl.ApplyTrackingPolicy(*record, &visit)
 		return insertVisit(ctx, now, &visit)
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	return record, &visit, nil
+}
+
+func claimWriteError(err error) error {
+	// Laravel's PostgreSQL driver groups serialization failures (40001)
+	// with deadlocks. Preserve actual deadlocks for the caller to handle.
+	if query, ok := errors.AsType[*db.QueryError](err); ok && query.Failure == db.Deadlock && query.Code == "40001" {
+		return shorturl.ErrSingleUseExhausted
+	}
+	return err
 }
 
 func insertVisit(ctx context.Context, now time.Time, visit *shorturl.ShortURLVisit) error {
@@ -221,6 +265,7 @@ func insertVisit(ctx context.Context, now time.Time, visit *shorturl.ShortURLVis
 type urlRow struct {
 	shorturl.ShortURL
 	ActivatedAt *time.Time
+	ConsumedAt  *time.Time
 	CreatedAt   *time.Time
 	UpdatedAt   *time.Time
 }

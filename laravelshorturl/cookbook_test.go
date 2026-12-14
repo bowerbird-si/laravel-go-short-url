@@ -2,6 +2,7 @@ package laravelshorturl_test
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ func TestCookbookSingleUseInviteLink(t *testing.T) {
 	options := appOptions(t)
 	options.Packages = []laravel.Package{
 		laravelshorturl.New(func(cfg *laravelshorturl.Config) {
+			cfg.KeyLength = 22
 			cfg.Clock = func() time.Time { return current }
 		}),
 	}
@@ -39,6 +41,10 @@ func TestCookbookSingleUseInviteLink(t *testing.T) {
 		Make(client.Context())
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if len(link.URLKey) != 22 {
+		t.Fatalf("invite key length = %d, want 22", len(link.URLKey))
 	}
 
 	// Not active yet.
@@ -80,7 +86,7 @@ func TestCookbookQueryForwardingWithFragment(t *testing.T) {
 }
 
 func TestCookbookPrivacyNoIPAndVisitedEvent(t *testing.T) {
-	var observedKey string
+	var observedLinkID int64
 	var observedVisitID int64
 	options := appOptions(t)
 	options.Packages = []laravel.Package{
@@ -90,11 +96,8 @@ func TestCookbookPrivacyNoIPAndVisitedEvent(t *testing.T) {
 	}
 	options.Listeners = []laravel.Listener{
 		laravel.Listen(func(ctx context.Context, visited laravelshorturl.ShortURLVisited) error {
-			parent, err := laravelshorturl.ShortURLForVisit(ctx, visited.Visit)
-			if err != nil {
-				return err
-			}
-			observedKey = parent.URLKey
+			slog.InfoContext(ctx, "short link visited", "short_url_id", visited.ShortURL.ID, "visit_id", visited.Visit.ID)
+			observedLinkID = visited.ShortURL.ID
 			observedVisitID = visited.Visit.ID
 			return nil
 		}),
@@ -127,8 +130,8 @@ func TestCookbookPrivacyNoIPAndVisitedEvent(t *testing.T) {
 	if visits[0].IPAddress != nil {
 		t.Fatalf("expected nil IP address, got %q", *visits[0].IPAddress)
 	}
-	if observedKey != link.URLKey || observedVisitID != visits[0].ID {
-		t.Fatalf("listener got key=%q visitID=%d; want %q %d", observedKey, observedVisitID, link.URLKey, visits[0].ID)
+	if observedLinkID != link.ID || observedVisitID != visits[0].ID {
+		t.Fatalf("listener got short_url_id=%d visit_id=%d, want %d and %d", observedLinkID, observedVisitID, link.ID, visits[0].ID)
 	}
 }
 

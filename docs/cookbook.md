@@ -8,7 +8,17 @@ Every Go recipe below is compiled and verified in [`laravelshorturl/cookbook_tes
 
 **Goal:** Issue a one-time link that activates at a scheduled time, expires after 24 hours, redirects with `302 Found`, and sends `Cache-Control: no-store`.
 
-**Setup:** Register `laravelshorturl.New()` in `laravel.Options.Packages` and run `migrate`.
+Register the package with 22-character random keys in `laravel.Options.Packages`, then run `migrate`.
+
+```go
+pkg := laravelshorturl.New(func(cfg *laravelshorturl.Config) {
+	cfg.KeyLength = 22
+})
+```
+
+With the default 62-character alphabet, 22 random characters provide about 131 bits of entropy for
+confidential invites. The PHP-compatible five-character default provides about 30 bits and is suitable
+for public aliases.
 
 ```go
 func createInviteLink(ctx context.Context, now time.Time) (*shorturl.ShortURL, error) {
@@ -26,7 +36,9 @@ func createInviteLink(ctx context.Context, now time.Time) (*shorturl.ShortURL, e
 }
 ```
 
-**How it works and pitfalls:** Before `ActivatedAt` or after `DeactivatedAt`, the redirect handler returns `404 Not Found`. When the first visitor redeems the link, `DBStore.ClaimAndRecordVisit` locks the `short_urls` row inside a database transaction (`SELECT ... FOR UPDATE`), verifies zero prior visits, and inserts the visit row atomically so concurrent requests cannot redeem the same link twice. The response includes `Cache-Control: no-store`.
+Before `ActivatedAt`, after `DeactivatedAt`, and after redemption, the handler returns `404 Not Found`.
+The store checks the time after locking the link and writes `consumed_at` and the visit in one
+transaction. The redirect and availability errors both include `Cache-Control: no-store`.
 
 ## Forwarding query parameters safely
 
@@ -74,7 +86,7 @@ func createNoIPLink(ctx context.Context) (*shorturl.ShortURL, error) {
 }
 ```
 
-**How it works and pitfalls:** When `TrackVisits` is `false`, a minimal visit row (`short_url_id` and `visited_at` only, with all metadata columns `NULL`) is still inserted so `SingleUse` enforcement and visit counts remain accurate without storing visitor metadata.
+**How it works and pitfalls:** When `TrackVisits` is `false`, a minimal visit row (`short_url_id` and `visited_at` only, with all metadata columns `NULL`) is still inserted to preserve visit counts without storing visitor metadata. The store clears disabled fields before writing the visit.
 
 ## Listening to `ShortURLVisited` events
 
@@ -82,14 +94,9 @@ func createNoIPLink(ctx context.Context) (*shorturl.ShortURL, error) {
 
 ```go
 listener := laravel.Listen(func(ctx context.Context, visited laravelshorturl.ShortURLVisited) error {
-	parent, err := laravelshorturl.ShortURLForVisit(ctx, visited.Visit)
-	if err != nil {
-		return err
-	}
 	slog.InfoContext(ctx, "short link visited",
-		"key", parent.URLKey,
+		"short_url_id", visited.ShortURL.ID,
 		"visit_id", visited.Visit.ID,
-		"device", visited.Visit.DeviceType,
 	)
 	return nil
 })

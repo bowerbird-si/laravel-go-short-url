@@ -106,22 +106,40 @@ func (cfg Config) Validate() error {
 		return fmt.Errorf("%w: key salt is empty", ErrInvalidConfig)
 	case !validAlphabet(cfg.Alphabet):
 		return fmt.Errorf("%w: alphabet must have at least 16 unique printable ASCII characters without path delimiters", ErrInvalidConfig)
+	case cfg.KeyLength*maxAlphabetEncodedByteLength(cfg.Alphabet) > maxURLKeyLength:
+		return fmt.Errorf("%w: encoded key length can exceed %d bytes", ErrInvalidConfig, maxURLKeyLength)
 	case !validSchemes(cfg.AllowedURLSchemes):
 		return fmt.Errorf("%w: allowed schemes must contain only http:// or https://", ErrInvalidConfig)
 	case cfg.MaxKeyRetries < 0:
 		return fmt.Errorf("%w: maximum key retries cannot be negative", ErrInvalidConfig)
 	}
 	if cfg.DefaultURL != "" {
-		if err := ValidateDestinationURL(cfg.DefaultURL, httpSchemes()); err != nil {
+		if err := validateBaseURL(cfg.DefaultURL); err != nil {
 			return fmt.Errorf("%w: default URL: %w", ErrInvalidConfig, err)
 		}
 	}
 	if cfg.AppURL != "" {
-		if err := ValidateDestinationURL(cfg.AppURL, httpSchemes()); err != nil {
+		if err := validateBaseURL(cfg.AppURL); err != nil {
 			return fmt.Errorf("%w: app URL: %w", ErrInvalidConfig, err)
 		}
 	}
 	return nil
+}
+
+func validateBaseURL(raw string) error {
+	if strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%w: base URL must omit query and fragment", ErrInvalidDestinationURL)
+	}
+	return ValidateDestinationURL(raw, httpSchemes())
+}
+
+func maxAlphabetEncodedByteLength(alphabet string) int {
+	for i := range len(alphabet) {
+		if !isURLKeyLiteral(alphabet[i]) {
+			return 3
+		}
+	}
+	return 1
 }
 
 func validAlphabet(alphabet string) bool {

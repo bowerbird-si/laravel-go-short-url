@@ -105,7 +105,7 @@ func TestResolverValidationBeforeClaimCommit(t *testing.T) {
 		want                     error
 	}{
 		{"invalid persisted destination", "javascript:alert(1)", "", 301, ErrInvalidDestinationURL},
-		{"invalid forwarded query", "https://example.com", "x=%", 301, ErrInvalidDestinationURL},
+		{"invalid forwarded query", "https://example.com", "x=%", 301, ErrInvalidQuery},
 		{"invalid persisted status", "https://example.com", "", 0, ErrInvalidRedirectStatusCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,5 +232,36 @@ func TestResolverInvalidOptions(t *testing.T) {
 	}
 	if _, err := NewResolver(NewMemoryStore(), DefaultConfig(), WithUserAgentDriver(nil)); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatal(err)
+	}
+}
+
+func TestResolverBoundsMetadataBeforeProcessing(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	link := &ShortURL{
+		URLKey: "bounded", DestinationURL: "https://example.com", RedirectStatusCode: 302,
+		TrackVisits: true, TrackIPAddress: true, TrackRefererURL: true, TrackBrowser: true,
+	}
+	if err := store.Create(ctx, link); err != nil {
+		t.Fatal(err)
+	}
+	driver := userAgentFunc(func(input string) UserAgentInfo {
+		if input != strings.Repeat("x", 1024) {
+			t.Errorf("driver received %d bytes", len(input))
+		}
+		return UserAgentInfo{Browser: "Example"}
+	})
+	resolver, err := NewResolver(store, DefaultConfig(), WithUserAgentDriver(driver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := resolver.Resolve(ctx, link.URLKey, VisitInput{
+		UserAgent:  strings.Repeat("x", 1024) + "extra",
+		IPAddress:  strings.Repeat("\x00", 128) + "192.0.2.10",
+		RefererURL: strings.Repeat("\x00", 4096) + "https://example.com/referrer",
+	})
+	if err != nil || result.Visit.IPAddress != nil || result.Visit.RefererURL != nil ||
+		result.Visit.Browser == nil || *result.Visit.Browser != "Example" {
+		t.Fatalf("resolution = %+v, %v", result, err)
 	}
 }

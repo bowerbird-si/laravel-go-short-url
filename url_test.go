@@ -2,6 +2,7 @@ package shorturl
 
 import (
 	"errors"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -58,9 +59,34 @@ func TestInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestBaseURLsAndEncodedAlphabetLength(t *testing.T) {
+	for _, suffix := range []string{"?query", "#fragment", "?", "#"} {
+		for _, set := range []func(*Config, string){
+			func(cfg *Config, base string) { cfg.DefaultURL = base },
+			func(cfg *Config, base string) { cfg.AppURL = base },
+		} {
+			cfg := DefaultConfig()
+			set(&cfg, "https://links.example/path"+suffix)
+			if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("base URL with %q: %v", suffix, err)
+			}
+		}
+	}
+	cfg := DefaultConfig()
+	cfg.Alphabet += "~"
+	cfg.KeyLength = 85
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.KeyLength++
+	if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expanded alphabet: %v", err)
+	}
+}
+
 func TestValidateDestinationURL(t *testing.T) {
 	for _, raw := range []string{
-		"https://example.com/p?q=1#s", "HTTP://example.com", "https://example.com:65535/", "https://[::1]:443/",
+		"https://example.com/p?q=1#s", "HTTP://example.com", "https://example.com:65535/", "https://[2001:db8::1]:443/",
 		"https://example.com/embedded/http://another.example", "https://example.com/?q=%0D%0A",
 	} {
 		if err := ValidateDestinationURL(raw, httpSchemes()); err != nil {
@@ -112,6 +138,22 @@ func TestURLHelpers(t *testing.T) {
 	}
 }
 
+func TestURLEncodedTilde(t *testing.T) {
+	encoded, err := EncodeURLKey("a~b")
+	if err != nil || encoded != "a%7Eb" {
+		t.Fatalf("EncodeURLKey = %q, %v", encoded, err)
+	}
+	decoded, err := url.QueryUnescape(encoded)
+	if err != nil || decoded != "a~b" || validateEncodedKey(encoded) != nil {
+		t.Fatalf("key round-trip = %q, %v", decoded, err)
+	}
+	for _, key := range []string{"a~b", "a%7eb"} {
+		if err := validateEncodedKey(key); !errors.Is(err, ErrInvalidURLKey) {
+			t.Errorf("noncanonical key %q: %v", key, err)
+		}
+	}
+}
+
 func TestForwardQueryParams(t *testing.T) {
 	for _, tc := range []struct{ destination, rawQuery, expected string }{
 		{"https://example.com?p=existing#frag", "p=1&p=2&x=a%20b&header=\r\nX-Test: bad",
@@ -126,7 +168,7 @@ func TestForwardQueryParams(t *testing.T) {
 		}
 	}
 	for _, query := range []string{"bad=%2", "bad=" + strings.Repeat("x", MaxURLLength), strings.Repeat("\n", MaxURLLength/2)} {
-		if _, err := ForwardQueryParams("https://example.com", query); !errors.Is(err, ErrInvalidDestinationURL) {
+		if _, err := ForwardQueryParams("https://example.com", query); !errors.Is(err, ErrInvalidQuery) {
 			t.Errorf("invalid query: %v", err)
 		}
 	}

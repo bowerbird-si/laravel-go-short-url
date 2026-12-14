@@ -88,10 +88,9 @@ func NewResolver(store Store, cfg Config, opts ...ResolverOption) (*Resolver, er
 // Resolve redeems a key and records a visit, as in PHP's Resolver::handleVisit.
 // If the post-commit hook fails, Resolve returns both the committed resolution and the hook error.
 func (r *Resolver) Resolve(ctx context.Context, key string, input VisitInput) (*Resolution, error) {
-	now := r.clock()
 	var redirect string
 	var status int
-	record, visit, err := r.store.ClaimAndRecordVisit(ctx, key, now, func(record *ShortURL) (*ShortURLVisit, error) {
+	record, visit, err := r.store.ClaimAndRecordVisit(ctx, key, r.clock, func(record *ShortURL, now time.Time) (*ShortURLVisit, error) {
 		if err := ValidateDestinationURL(record.DestinationURL, r.cfg.AllowedURLSchemes); err != nil {
 			return nil, err
 		}
@@ -129,7 +128,7 @@ func (r *Resolver) buildVisit(record *ShortURL, now time.Time, input VisitInput)
 	var info UserAgentInfo
 	if record.TrackOperatingSystem || record.TrackOperatingSystemVersion ||
 		record.TrackBrowser || record.TrackBrowserVersion || record.TrackDeviceType {
-		info = r.driver.Parse(input.UserAgent)
+		info = r.driver.Parse(input.UserAgent[:min(len(input.UserAgent), maxUserAgentLength)])
 	}
 	if info.IsRobot() {
 		info.OperatingSystem, info.OperatingSystemVersion = "", ""
@@ -140,12 +139,12 @@ func (r *Resolver) buildVisit(record *ShortURL, now time.Time, input VisitInput)
 		max     int
 		target  **string
 	}{
-		{record.TrackIPAddress, input.IPAddress, 45, &visit.IPAddress},
+		{record.TrackIPAddress, input.IPAddress[:min(len(input.IPAddress), 128)], 45, &visit.IPAddress},
 		{record.TrackOperatingSystem, info.OperatingSystem, 255, &visit.OperatingSystem},
 		{record.TrackOperatingSystemVersion, info.OperatingSystemVersion, 255, &visit.OperatingSystemVersion},
 		{record.TrackBrowser, info.Browser, 255, &visit.Browser},
 		{record.TrackBrowserVersion, info.BrowserVersion, 255, &visit.BrowserVersion},
-		{record.TrackRefererURL, input.RefererURL, 255, &visit.RefererURL},
+		{record.TrackRefererURL, input.RefererURL[:min(len(input.RefererURL), 4096)], 255, &visit.RefererURL},
 		{record.TrackDeviceType, info.DeviceType, 255, &visit.DeviceType},
 	} {
 		if field.enabled {

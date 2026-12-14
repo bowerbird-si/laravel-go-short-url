@@ -60,7 +60,7 @@ func createShortURLs(ctx context.Context) error {
 		if dialect == db.MySQL || dialect == db.MariaDB {
 			key.Charset("utf8mb4").Collation("utf8mb4_bin")
 		}
-		table.String("default_short_url")
+		table.Text("default_short_url")
 		table.Boolean("single_use")
 		table.Boolean("forward_query_params").Default(false)
 		table.Boolean("track_visits")
@@ -74,6 +74,7 @@ func createShortURLs(ctx context.Context) error {
 		table.Boolean("track_device_type").Default(false)
 		table.Timestamp("activated_at").Nullable()
 		table.Timestamp("deactivated_at").Nullable()
+		table.Timestamp("consumed_at").Nullable()
 		table.Timestamps()
 	})
 }

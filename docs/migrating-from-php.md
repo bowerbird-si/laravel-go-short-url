@@ -87,6 +87,9 @@ Additional Go-specific details to keep in mind:
 - **Boolean builder arguments:** Go does not support default parameter values, so methods like `SingleUse(true)`, `Secure(false)`, and `ForwardQueryParams(true)` take an explicit `bool`.
 - **Root-level prefix via environment:** Because `go.laravel.com/config.Env` treats blank dotenv values as unset, set `SHORT_URL_PREFIX=/` in `.env` (or `cfg.Prefix = ""` in a Go callback) to serve short links at `/{shortURLKey}`.
 - **HTTPS scheme upgrade:** `Secure(true)` / `EnforceHTTPS` rewrites only the leading `http://` scheme to `https://` and leaves any `http://` substrings inside paths or query parameters untouched.
-- **Query forwarding with fragments:** Forwarded query parameters are inserted before any `#fragment` rather than appended after it.
+- Go inserts forwarded query parameters before any `#fragment` and preserves repeated incoming keys such as `?x=1&x=2`. PHP's `Request::query()` keeps the last value for each repeated key.
+- The pure-Go `DefaultUserAgentDriver` covers major browser, OS, and device patterns plus all eight PHP User-Agent conformance fixtures. Configure a custom `shorturl.UserAgentDriver` if your application needs full `whichbrowser/parser` coverage.
+- `ToRecord()` returns a fresh candidate without retaining a generated key on the builder. Use `Make()` to generate and persist a key, with collision retry for random keys.
+- `BeforeCreate` accepts a callback that mutates typed `shorturl.ShortURL` fields. Go revalidates the record after the callback. PHP's callback can write arbitrary Eloquent attributes.
 - **Full `ResetOptions`:** `Builder.ResetOptions` resets every option, including `TrackOperatingSystemVersion`, callbacks, seeds, and pending validation errors.
-- **Atomic single-use redemption:** `ClaimAndRecordVisit` checks prior visits and inserts the visit inside one database transaction with row locking (`LockForUpdate`).
+- **Atomic single-use redemption:** `ClaimAndRecordVisit` checks availability after locking the link and commits `consumed_at` and the visit together. Deleting the visit later does not reopen the link.

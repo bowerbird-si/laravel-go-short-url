@@ -11,7 +11,7 @@ func FuzzValidateDestinationURL(f *testing.F) {
 		"https://example.com/p?q=1", "HTTP://example.com:80/", "//evil.example", "https:///path",
 		"https://example.com/\r\nX-Test: value", `https://example.com\@evil.example/`,
 		"javascript:alert(1)", "data:text/html,Example", "vbscript:msgbox(1)", "file:///test",
-		"https://example.com:65536", "https://[::1]:443/",
+		"https://example.com:65536", "https://[2001:db8::1]:443/",
 	} {
 		f.Add(raw)
 	}
@@ -79,7 +79,7 @@ func FuzzParseUserAgent(f *testing.F) {
 }
 
 func FuzzEncodeURLKey(f *testing.F) {
-	for _, key := range []string{"abc", "my key", "a+b", ".", "..", "a/b", `a\b`, "%2F", "\r\n", "\x00", ""} {
+	for _, key := range []string{"abc", "my key", "a+b", "a~b", ".", "..", "a/b", `a\b`, "%2F", "\r\n", "\x00", ""} {
 		f.Add(key)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {

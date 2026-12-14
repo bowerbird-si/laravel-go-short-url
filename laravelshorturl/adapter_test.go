@@ -7,7 +7,10 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +31,12 @@ const testIP = "192.0.2.10"
 
 func sqliteDB(t *testing.T, path string) *db.DB {
 	t.Helper()
-	conn, err := db.Open(db.Config{URL: "sqlite:" + path}, sqlite.Driver)
+	return openSQLite(t, db.Config{URL: "sqlite:" + path})
+}
+
+func openSQLite(t *testing.T, cfg db.Config) *db.DB {
+	t.Helper()
+	conn, err := db.Open(cfg, sqlite.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +93,7 @@ func TestMigrations(t *testing.T) {
 			"id", "destination_url", "url_key", "default_short_url", "single_use", "forward_query_params", "track_visits",
 			"redirect_status_code", "track_ip_address", "track_operating_system", "track_operating_system_version",
 			"track_browser", "track_browser_version", "track_referer_url", "track_device_type", "activated_at",
-			"deactivated_at", "created_at", "updated_at",
+			"deactivated_at", "consumed_at", "created_at", "updated_at",
 		},
 		"short_url_visits": {
 			"id", "short_url_id", "ip_address", "operating_system", "operating_system_version", "browser",
@@ -125,8 +133,7 @@ func TestMigrations(t *testing.T) {
 		t.Fatalf("destination lookup = %+v, %v", links, err)
 	}
 
-	now := time.Now().UTC()
-	_, _, err = store.ClaimAndRecordVisit(ctx, record.URLKey, now, func(*shorturl.ShortURL) (*shorturl.ShortURLVisit, error) {
+	_, _, err = store.ClaimAndRecordVisit(ctx, record.URLKey, nil, func(_ *shorturl.ShortURL, now time.Time) (*shorturl.ShortURLVisit, error) {
 		return &shorturl.ShortURLVisit{VisitedAt: now}, nil
 	})
 	if err != nil {
@@ -165,6 +172,7 @@ func TestRoutes(t *testing.T) {
 			if test.manual {
 				options.Routes.Bare = func(route *routing.Router, _ *config.Config) {
 					laravelshorturl.Routes(route, test.prefix, middleware)
+					route.Get("/custom/{shortURLKey}/visit", laravelshorturl.Handler)
 				}
 			}
 			client := laraveltest.New(t, options)
@@ -182,6 +190,7 @@ func TestRoutes(t *testing.T) {
 			}
 			if test.manual {
 				httpClient.Get("/short/link").AssertStatus(http.StatusNotFound)
+				httpClient.Get("/custom/link/visit").AssertStatus(http.StatusMovedPermanently).AssertHeader("Location", destination)
 			}
 		})
 	}
@@ -198,6 +207,9 @@ func TestRedirectStatusQueryAndEncodedKeys(t *testing.T) {
 		{"301", "301", 301, false},
 		{"two words", "two+words", 302, true},
 		{"two+words", "two%2Bwords", 307, true},
+		{"a~b", "a%7Eb", 301, false},
+		{"tilde~alias", "tilde~alias", 301, false},
+		{strings.Repeat("x", 255), strings.Repeat("x", 255), 301, false},
 		{"été", "%C3%A9t%C3%A9", 308, true},
 	} {
 		target := destination + "?x=1#section"
@@ -218,7 +230,7 @@ func TestSingleUse(t *testing.T) {
 	httpClient := client.WithoutRedirects()
 	makeLink(t, client.Context(), "single", destination, func(b *shorturl.Builder) { b.SingleUse(true) })
 	httpClient.Get("/short/single").AssertStatus(http.StatusMovedPermanently).AssertHeader("Cache-Control", "no-store")
-	httpClient.Get("/short/single").AssertStatus(http.StatusNotFound)
+	httpClient.Get("/short/single").AssertStatus(http.StatusNotFound).AssertHeader("Cache-Control", "no-store")
 
 	record := makeLink(t, client.Context(), "concurrent", destination, func(b *shorturl.Builder) {
 		b.SingleUse(true).TrackVisits(false)
@@ -254,6 +266,107 @@ func TestSingleUse(t *testing.T) {
 	}
 }
 
+func TestSingleUseClaimSurvivesVisitCleanup(t *testing.T) {
+	var queries []string
+	conn := openSQLite(t, db.Config{URL: "sqlite::memory:", Listener: func(_ context.Context, query db.ExecutedQuery) {
+		queries = append(queries, query.SQL)
+	}})
+	ctx := conn.Context(t.Context())
+	migrator := db.Migrator{DB: conn, Migrations: laravelshorturl.Migrations()}
+	if _, err := migrator.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &laravelshorturl.DBStore{}
+	link := &shorturl.ShortURL{URLKey: "single", DestinationURL: destination, SingleUse: true}
+	if err := store.Create(ctx, link); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	buildVisit := func(_ *shorturl.ShortURL, now time.Time) (*shorturl.ShortURLVisit, error) {
+		return &shorturl.ShortURLVisit{VisitedAt: now}, nil
+	}
+	visits := db.Table("short_url_visits").Where("short_url_id", "=", link.ID)
+	// Imported links may have a visit without a consumption timestamp.
+	if err := visits.Insert(ctx, db.Values{"short_url_id": link.ID, "visited_at": now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, time.Now, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
+		t.Fatalf("claim with legacy visit = %v", err)
+	}
+	if _, err := visits.Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, func() time.Time { return now }, buildVisit); err != nil {
+		t.Fatal(err)
+	}
+	const update = `update "short_urls" set "consumed_at" = ? where "id" = ? and "consumed_at" is null`
+	if !slices.Contains(queries, update) {
+		t.Fatalf("missing conditional update %q in %v", update, queries)
+	}
+	row, err := db.Table("short_urls").Where("id", "=", link.ID).First[struct{ ConsumedAt *time.Time }](ctx)
+	if err != nil || row.ConsumedAt == nil || !row.ConsumedAt.Equal(now) {
+		t.Fatalf("consumed_at = %v, %v", row.ConsumedAt, err)
+	}
+	if _, err := visits.Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, time.Now, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
+		t.Fatalf("claim after visit cleanup = %v", err)
+	}
+}
+
+func TestDBStoreChecksTimeAfterLock(t *testing.T) {
+	conn := openSQLite(t, db.Config{URL: "sqlite::memory:", MaxConnections: 1})
+	ctx, cancel := context.WithTimeout(conn.Context(t.Context()), 5*time.Second)
+	defer cancel()
+	migrator := db.Migrator{DB: conn, Migrations: laravelshorturl.Migrations()}
+	if _, err := migrator.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &laravelshorturl.DBStore{}
+	expiry := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	link := &shorturl.ShortURL{URLKey: "expiring", DestinationURL: destination, DeactivatedAt: &expiry}
+	if err := store.Create(ctx, link); err != nil {
+		t.Fatal(err)
+	}
+
+	var expired atomic.Bool
+	done := make(chan error, 1)
+	if err := db.Transaction(ctx, func(context.Context) error {
+		pool := conn.Pool()
+		waitCount := pool.Stats().WaitCount
+		go func() {
+			_, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, func() time.Time {
+				if expired.Load() {
+					return expiry.Add(time.Second)
+				}
+				return expiry.Add(-time.Second)
+			}, func(*shorturl.ShortURL, time.Time) (*shorturl.ShortURLVisit, error) {
+				t.Error("visit callback ran after expiry")
+				return &shorturl.ShortURLVisit{}, nil
+			})
+			done <- err
+		}()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		// The immediate SQLite transaction holds the only pooled connection.
+		for pool.Stats().WaitCount == waitCount {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
+		expired.Store(true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, shorturl.ErrDeactivated) {
+		t.Fatalf("claim = %v, want ErrDeactivated", err)
+	}
+}
+
 func TestActivationWindow(t *testing.T) {
 	activation := time.Date(2026, 12, 14, 11, 0, 0, 0, time.FixedZone("CET", 3600))
 	expiry := activation.Add(time.Hour)
@@ -263,13 +376,13 @@ func TestActivationWindow(t *testing.T) {
 		b.ActivateAt(activation).DeactivateAt(expiry)
 	})
 	httpClient := client.WithoutRedirects()
-	httpClient.Get("/short/window").AssertStatus(http.StatusNotFound)
+	httpClient.Get("/short/window").AssertStatus(http.StatusNotFound).AssertHeader("Cache-Control", "no-store")
 	for _, instant := range []time.Time{activation, expiry} {
 		now = instant
 		httpClient.Get("/short/window").AssertStatus(http.StatusMovedPermanently).AssertHeader("Cache-Control", "no-store")
 	}
 	now = expiry.Add(time.Second)
-	httpClient.Get("/short/window").AssertStatus(http.StatusNotFound)
+	httpClient.Get("/short/window").AssertStatus(http.StatusNotFound).AssertHeader("Cache-Control", "no-store")
 	stored, err := laravelshorturl.FindByKey(client.Context(), record.URLKey)
 	if err != nil || !stored.ActivatedAt.Equal(activation) || stored.DeactivatedAt == nil || !stored.DeactivatedAt.Equal(expiry) {
 		t.Fatalf("stored window = %+v, %v", stored, err)
@@ -315,11 +428,65 @@ func TestMetadataAndVisitedEvent(t *testing.T) {
 	fake.AssertDispatchedTimes[laravelshorturl.ShortURLVisited](3)
 }
 
+func TestDBStoreEnforcesTrackingPolicy(t *testing.T) {
+	client := testApp(t)
+	ctx := client.Context()
+	link := makeLink(t, ctx, "private", destination, func(b *shorturl.Builder) {
+		b.TrackIPAddress(false)
+	})
+	store := laravelshorturl.From(ctx).Store()
+	ip := testIP
+	_, visit, err := store.ClaimAndRecordVisit(ctx, link.URLKey, nil, func(snapshot *shorturl.ShortURL, now time.Time) (*shorturl.ShortURLVisit, error) {
+		snapshot.TrackIPAddress = true
+		return &shorturl.ShortURLVisit{IPAddress: &ip, VisitedAt: now}, nil
+	})
+	if err != nil || visit.IPAddress != nil {
+		t.Fatalf("claim = %+v, %v", visit, err)
+	}
+	null, err := db.Table("short_url_visits").Where("id", "=", visit.ID).WhereNull("ip_address").Exists(ctx)
+	if err != nil || !null {
+		t.Fatalf("stored IP is SQL NULL = %v, %v", null, err)
+	}
+}
+
+func TestUnavailableAndMalformedRequests(t *testing.T) {
+	client := testApp(t)
+	httpClient := client.WithoutRedirects()
+	for _, path := range []string{"/short/missing", "/short/%00"} {
+		httpClient.Get(path).AssertStatus(http.StatusNotFound).AssertHeader("Cache-Control", "no-store")
+	}
+	makeLink(t, client.Context(), "forward", destination, func(b *shorturl.Builder) {
+		b.ForwardQueryParams(true).SingleUse(true)
+	})
+	httpClient.Get("/short/forward?x=%ZZ").AssertStatus(http.StatusBadRequest).AssertHeader("Cache-Control", "no-store")
+	httpClient.Get("/short/forward?x=valid").AssertStatus(http.StatusMovedPermanently)
+}
+
+func TestListenerFailureKeepsCommittedRedirect(t *testing.T) {
+	options := appOptions(t)
+	options.Packages = []laravel.Package{laravelshorturl.New()}
+	calls := 0
+	options.Listeners = []laravel.Listener{laravel.Listen(func(context.Context, laravelshorturl.ShortURLVisited) error {
+		calls++
+		return errors.New("listener failed")
+	})}
+	client := laraveltest.New(t, options)
+	client.Command("migrate").AssertSuccessful()
+	makeLink(t, client.Context(), "single", destination, func(b *shorturl.Builder) { b.SingleUse(true) })
+	httpClient := client.WithoutRedirects()
+	httpClient.Get("/short/single").AssertStatus(http.StatusMovedPermanently).
+		AssertHeader("Location", destination).AssertHeader("Cache-Control", "no-store")
+	httpClient.Get("/short/single").AssertStatus(http.StatusNotFound)
+	if calls != 1 {
+		t.Fatalf("listener called %d times, want 1", calls)
+	}
+}
+
 func TestEventWaitsForOuterCommit(t *testing.T) {
 	client := testApp(t)
 	fake := eventtest.New(client)
 	ctx := client.Context()
-	link := makeLink(t, ctx, "rollback", destination, nil)
+	link := makeLink(t, ctx, "rollback", destination, func(b *shorturl.Builder) { b.SingleUse(true) })
 	rollback := errors.New("roll back test visit")
 	err := db.Transaction(ctx, func(ctx context.Context) error {
 		if _, err := laravelshorturl.From(ctx).Resolve(ctx, link.URLKey, shorturl.VisitInput{}); err != nil {
@@ -335,6 +502,7 @@ func TestEventWaitsForOuterCommit(t *testing.T) {
 	if count, err := laravelshorturl.From(ctx).Store().VisitCount(ctx, link.ID); count != 0 || err != nil {
 		t.Fatalf("visits after rollback = %d, %v", count, err)
 	}
+	client.WithoutRedirects().Get("/short/rollback").AssertStatus(http.StatusMovedPermanently)
 }
 
 type sequenceGenerator struct {
@@ -353,26 +521,47 @@ func (g *sequenceGenerator) GenerateKeyUsing(int64) (string, error) {
 
 func TestCollisionAtInsertIsRetried(t *testing.T) {
 	generator := &sequenceGenerator{keys: []string{"collision", "fresh"}}
-	client := testApp(t, func(cfg *laravelshorturl.Config) { cfg.KeyGenerator = generator })
+	var queries []string
+	options := appOptions(t)
+	options.DB = openSQLite(t, db.Config{URL: "sqlite::memory:", Listener: func(_ context.Context, query db.ExecutedQuery) {
+		queries = append(queries, query.SQL)
+	}})
+	options.Packages = []laravel.Package{laravelshorturl.New(func(cfg *laravelshorturl.Config) {
+		cfg.KeyGenerator = generator
+	})}
+	client := laraveltest.New(t, options)
+	client.Command("migrate").AssertSuccessful()
 	ctx := client.Context()
-	store := laravelshorturl.From(ctx).Store()
-	builder, err := laravelshorturl.NewBuilder(ctx)
-	if err != nil {
+	queries = nil
+	if err := db.Transaction(ctx, func(ctx context.Context) error {
+		store := laravelshorturl.From(ctx).Store()
+		builder, err := laravelshorturl.NewBuilder(ctx)
+		if err != nil {
+			return err
+		}
+		fired := false
+		record, err := builder.DestinationURL(destination).BeforeCreate(func(record *shorturl.ShortURL) {
+			if fired {
+				return
+			}
+			fired = true
+			copy := *record
+			if err := store.Create(ctx, &copy); err != nil {
+				t.Error(err)
+			}
+		}).Make(ctx)
+		if err != nil || record.URLKey != "fresh" || len(generator.keys) != 0 {
+			t.Errorf("make after collision = %+v, %v", record, err)
+		}
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	fired := false
-	record, err := builder.DestinationURL(destination).BeforeCreate(func(record *shorturl.ShortURL) {
-		if fired {
-			return
-		}
-		fired = true
-		copy := *record
-		if err := store.Create(ctx, &copy); err != nil {
-			t.Fatal(err)
-		}
-	}).Make(ctx)
-	if err != nil || record.URLKey != "fresh" || len(generator.keys) != 0 {
-		t.Fatalf("make after collision = %+v, %v", record, err)
+	if !slices.Contains(queries, "rollback to savepoint laravel_2") {
+		t.Fatalf("collision did not roll back its savepoint: %v", queries)
+	}
+	if _, err := laravelshorturl.FindByKey(ctx, "fresh"); err != nil {
+		t.Fatal(err)
 	}
 }
 

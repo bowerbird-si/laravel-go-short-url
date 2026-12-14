@@ -99,11 +99,31 @@ func EncodeURLKey(key string) (string, error) {
 		hasASCIIControl(key) || strings.ContainsAny(key, `/\`) {
 		return "", ErrInvalidURLKey
 	}
-	encoded := url.QueryEscape(key)
-	if len(encoded) > maxURLKeyLength {
+	const hex = "0123456789ABCDEF"
+	var encoded strings.Builder
+	encoded.Grow(len(key))
+	for i := range len(key) {
+		c := key[i]
+		switch {
+		case isURLKeyLiteral(c):
+			encoded.WriteByte(c)
+		case c == ' ':
+			encoded.WriteByte('+')
+		default:
+			encoded.WriteByte('%')
+			encoded.WriteByte(hex[c>>4])
+			encoded.WriteByte(hex[c&15])
+		}
+	}
+	if encoded.Len() > maxURLKeyLength {
 		return "", ErrInvalidURLKey
 	}
-	return encoded, nil
+	return encoded.String(), nil
+}
+
+func isURLKeyLiteral(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+		c == '-' || c == '_' || c == '.'
 }
 
 func validateEncodedKey(key string) error {
@@ -131,7 +151,7 @@ func ForwardQueryParams(destinationURL, rawQuery string) (string, error) {
 		return destinationURL, nil
 	}
 	if len(rawQuery) > MaxURLLength {
-		return "", ErrInvalidDestinationURL
+		return "", ErrInvalidQuery
 	}
 
 	base, fragment, hasFragment := strings.Cut(destinationURL, "#")
@@ -152,7 +172,7 @@ func ForwardQueryParams(destinationURL, rawQuery string) (string, error) {
 		key, keyErr := url.QueryUnescape(key)
 		value, valueErr := url.QueryUnescape(value)
 		if keyErr != nil || valueErr != nil {
-			return "", ErrInvalidDestinationURL
+			return "", ErrInvalidQuery
 		}
 		result.WriteString(separator)
 		result.WriteString(url.QueryEscape(key))
@@ -160,7 +180,7 @@ func ForwardQueryParams(destinationURL, rawQuery string) (string, error) {
 		result.WriteString(url.QueryEscape(value))
 		separator = "&"
 		if result.Len() > MaxURLLength {
-			return "", ErrInvalidDestinationURL
+			return "", ErrInvalidQuery
 		}
 	}
 	if hasFragment {
@@ -169,7 +189,7 @@ func ForwardQueryParams(destinationURL, rawQuery string) (string, error) {
 	}
 	redirect := result.String()
 	if err := ValidateDestinationURL(redirect, httpSchemes()); err != nil {
-		return "", err
+		return "", ErrInvalidQuery
 	}
 	return redirect, nil
 }

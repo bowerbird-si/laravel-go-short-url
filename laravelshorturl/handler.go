@@ -2,6 +2,7 @@ package laravelshorturl
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,7 +32,7 @@ func Routes(route *routing.Router, prefix string, middleware ...web.Middleware) 
 func (s *Service) Handler(r *web.Request) *web.Response {
 	key, err := requestKey(r)
 	if err != nil {
-		return web.Abort(http.StatusNotFound)
+		return uncacheableError(http.StatusNotFound)
 	}
 	res, err := s.Resolve(r, key, shorturl.VisitInput{
 		IPAddress:  r.IP(),
@@ -40,11 +41,15 @@ func (s *Service) Handler(r *web.Request) *web.Response {
 		RawQuery:   r.URL.RawQuery,
 	})
 	switch {
+	case err != nil && res != nil:
+		slog.ErrorContext(r, "short URL visited listener failed", "error", err, "short_url_id", res.ShortURL.ID, "visit_id", res.Visit.ID)
+	case errors.Is(err, shorturl.ErrInvalidQuery):
+		return uncacheableError(http.StatusBadRequest)
 	case errors.Is(err, shorturl.ErrNotFound),
 		errors.Is(err, shorturl.ErrSingleUseExhausted),
 		errors.Is(err, shorturl.ErrNotActivated),
 		errors.Is(err, shorturl.ErrDeactivated):
-		return web.Abort(http.StatusNotFound)
+		return uncacheableError(http.StatusNotFound)
 	case err != nil:
 		return web.Fail(err)
 	}
@@ -55,15 +60,25 @@ func (s *Service) Handler(r *web.Request) *web.Response {
 	return response
 }
 
+func uncacheableError(status int) *web.Response {
+	return web.Fail(&web.Error{Status: status, Header: http.Header{"Cache-Control": {"no-store"}}})
+}
+
 func requestKey(r *web.Request) (string, error) {
-	key := r.PathValue("shortURLKey")
 	// The router path-unescapes the parameter. Short URL keys use query
 	// escaping, where a raw + represents a space and %2B a literal plus.
 	path := r.URL.EscapedPath()
+	if r.URL.RawPath != "" && path != r.URL.RawPath {
+		return "", shorturl.ErrInvalidURLKey
+	}
 	segment := path[strings.LastIndexByte(path, '/')+1:]
-	if decoded, err := url.PathUnescape(segment); err == nil && decoded == key {
-		if decoded, err := url.QueryUnescape(segment); err == nil {
-			key = decoded
+	key := r.PathValue("shortURLKey")
+	if decoded, err := url.PathUnescape(segment); err != nil {
+		return "", shorturl.ErrInvalidURLKey
+	} else if decoded == key {
+		key, err = url.QueryUnescape(segment)
+		if err != nil {
+			return "", shorturl.ErrInvalidURLKey
 		}
 	}
 	return shorturl.EncodeURLKey(key)

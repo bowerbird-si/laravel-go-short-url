@@ -44,6 +44,17 @@ pkg := laravelshorturl.New(func(cfg *laravelshorturl.Config) {
 
 To serve short links from the site root (`https://go.example.test/<key>`), set `cfg.Prefix = ""` in a callback or `SHORT_URL_PREFIX=/` in your environment configuration.
 
+## Confidential links and visit tracking
+
+The PHP-compatible five-character default gives about 30 bits of entropy with the default
+62-character alphabet. Use it for public aliases. For confidential or invite links using that alphabet,
+set `KeyLength >= 22` for about 131 bits of entropy or more.
+
+Single-use claiming sets `consumed_at` in the same transaction that inserts the visit.
+Single-use and expiring redirects and availability `404` responses carry `Cache-Control: no-store`.
+Both built-in stores apply the tracking switches before persisting a visit, clearing metadata
+for each disabled field or for all fields when `TrackVisits` is disabled.
+
 ## Named database connections
 
 When you set `cfg.Connection = "links"` (or `SHORT_URL_CONNECTION=links`), `Register` checks that the connection exists in `app.Config().Database.Connections` and registers migrations targeting that connection. Run migrations against that connection so Laravel records the migration state on the same database:
@@ -56,10 +67,10 @@ go run . migrate --database=links
 
 `shorturl.Config.Validate`, `shorturl.NewBuilder`, `shorturl.NewResolver`, and `laravelshorturl.Package.Register` validate configuration eagerly and wrap failures in `shorturl.ErrInvalidConfig`:
 
-- `KeyLength` must be between `3` and `255`.
+- `KeyLength` must be between `3` and `255`. The longest possible key after encoding must fit in `255` bytes.
 - `KeySalt` must be non-empty.
 - `Alphabet` must contain at least 16 unique printable ASCII characters without whitespace or path/query delimiters (`/?#%\`).
 - `AllowedURLSchemes` must be non-empty and contain only `http://` and/or `https://`.
 - `MaxKeyRetries` cannot be negative.
-- `DefaultURL` and `AppURL`, when non-empty, must be valid `http://` or `https://` URLs with a host and no ASCII control characters.
+- `DefaultURL` and `AppURL`, when non-empty, must be valid `http://` or `https://` URLs with a host. Queries, fragments, and ASCII control characters are rejected.
 - `Connection`, when non-empty in `laravelshorturl.Config`, must match a configured entry in `config.Database.Connections`.

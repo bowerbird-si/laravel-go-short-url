@@ -101,6 +101,31 @@ type ShortURLVisit struct {
 	UpdatedAt time.Time
 }
 
+// ApplyTrackingPolicy clears metadata disabled by the visit tracking switches
+// used by PHP's Resolver::handleVisit. For example, a link with TrackVisits
+// disabled keeps the visit timestamps and clears its IP address and other metadata.
+func ApplyTrackingPolicy(record ShortURL, visit *ShortURLVisit) {
+	if visit == nil {
+		return
+	}
+	for _, field := range []struct {
+		enabled bool
+		value   **string
+	}{
+		{record.TrackIPAddress, &visit.IPAddress},
+		{record.TrackOperatingSystem, &visit.OperatingSystem},
+		{record.TrackOperatingSystemVersion, &visit.OperatingSystemVersion},
+		{record.TrackBrowser, &visit.Browser},
+		{record.TrackBrowserVersion, &visit.BrowserVersion},
+		{record.TrackRefererURL, &visit.RefererURL},
+		{record.TrackDeviceType, &visit.DeviceType},
+	} {
+		if !record.TrackVisits || !field.enabled {
+			*field.value = nil
+		}
+	}
+}
+
 const (
 	// DeviceTypeDesktop is the desktop result from PHP's Resolver::guessDeviceType.
 	DeviceTypeDesktop = "desktop"
