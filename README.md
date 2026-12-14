@@ -21,15 +21,44 @@ go get github.com/bowerbird-si/laravel-go-short-url
 package shorturl_test
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bowerbird-si/laravel-go-short-url"
 )
 
-// The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(shorturl.Version != "")
-	// Output: true
+	ctx := context.Background()
+	store := shorturl.NewMemoryStore()
+	cfg := shorturl.DefaultConfig()
+	cfg.AppURL = "https://links.example"
+	cfg.Tracking.DefaultEnabled = false
+
+	builder, err := shorturl.NewBuilder(store, cfg)
+	if err != nil {
+		panic(err)
+	}
+	link, err := builder.DestinationURL("https://example.com/guide").
+		URLKey("guide").
+		ForwardQueryParams(true).
+		Make(ctx)
+	if err != nil {
+		panic(err)
+	}
+
+	resolver, err := shorturl.NewResolver(store, cfg)
+	if err != nil {
+		panic(err)
+	}
+	redirect, err := resolver.Resolve(ctx, link.URLKey, shorturl.VisitInput{RawQuery: "chapter=2"})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(link.DefaultShortURL)
+	fmt.Println(redirect.StatusCode, redirect.RedirectURL)
+	// Output:
+	// https://links.example/short/guide
+	// 301 https://example.com/guide?chapter=2
 }
 ```
 
@@ -66,10 +95,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-short-url/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 0 PHP fixtures (counted by `kit readme`)
+23 tests · 0 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-short-url`](https://github.com/bowerbird-si/laravel-rust-short-url): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing
