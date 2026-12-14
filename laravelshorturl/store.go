@@ -166,12 +166,13 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, clock fun
 	}
 	var record *shorturl.ShortURL
 	var visit shorturl.ShortURLVisit
+	exhausted := false
 	err := db.Transaction(ctx, func(ctx context.Context) error {
 		// SQLite's Laravel driver starts an immediate transaction, which
 		// locks out other writers before these reads.
 		row, err := findURLRow(ctx, whereURL(ctx, "url_key", key).LockForUpdate())
 		if err != nil {
-			return claimWriteError(err)
+			return err
 		}
 		now := clock()
 		link := row.record()
@@ -193,7 +194,14 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, clock fun
 				return err
 			}
 			if count > 0 {
-				return shorturl.ErrSingleUseExhausted
+				// Persist consumed_at and commit so later visit-retention
+				// cleanup cannot reopen this legacy single-use link.
+				if _, err := db.Table(urlsTable).Where("id", "=", record.ID).WhereNull("consumed_at").
+					Update(ctx, db.Values{"consumed_at": now.UTC()}); err != nil {
+					return claimWriteError(err)
+				}
+				exhausted = true
+				return nil
 			}
 			// Changing the locked parent row also invalidates a concurrent
 			// PostgreSQL repeatable-read snapshot of the unconsumed link.
@@ -227,18 +235,41 @@ func (s *DBStore) ClaimAndRecordVisit(ctx context.Context, key string, clock fun
 		return insertVisit(ctx, now, &visit)
 	})
 	if err != nil {
+		if isSerializationFailure(err) && isConfirmedSingleUseExhausted(db.Outside(ctx), key) {
+			return nil, nil, shorturl.ErrSingleUseExhausted
+		}
 		return nil, nil, err
+	}
+	if exhausted {
+		return nil, nil, shorturl.ErrSingleUseExhausted
 	}
 	return record, &visit, nil
 }
 
-func claimWriteError(err error) error {
+func isSerializationFailure(err error) bool {
 	// Laravel's PostgreSQL driver groups serialization failures (40001)
 	// with deadlocks. Preserve actual deadlocks for the caller to handle.
-	if query, ok := errors.AsType[*db.QueryError](err); ok && query.Failure == db.Deadlock && query.Code == "40001" {
+	query, ok := errors.AsType[*db.QueryError](err)
+	return ok && query.Failure == db.Deadlock && query.Code == "40001"
+}
+
+func claimWriteError(err error) error {
+	if isSerializationFailure(err) {
 		return shorturl.ErrSingleUseExhausted
 	}
 	return err
+}
+
+func isConfirmedSingleUseExhausted(ctx context.Context, key string) bool {
+	row, err := findURLRow(ctx, whereURL(ctx, "url_key", key))
+	if err != nil || !row.SingleUse {
+		return false
+	}
+	if row.ConsumedAt != nil {
+		return true
+	}
+	count, err := visitQuery(row.ID).Count(ctx)
+	return err == nil && count > 0
 }
 
 func insertVisit(ctx context.Context, now time.Time, visit *shorturl.ShortURLVisit) error {

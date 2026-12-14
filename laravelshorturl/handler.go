@@ -42,7 +42,7 @@ func (s *Service) Handler(r *web.Request) *web.Response {
 	})
 	switch {
 	case err != nil && res != nil:
-		slog.ErrorContext(r, "short URL visited listener failed", "error", err, "short_url_id", res.ShortURL.ID, "visit_id", res.Visit.ID)
+		slog.ErrorContext(r, "short URL visited listener failed", "short_url_id", res.ShortURL.ID, "visit_id", res.Visit.ID)
 	case errors.Is(err, shorturl.ErrInvalidQuery):
 		return uncacheableError(http.StatusBadRequest)
 	case errors.Is(err, shorturl.ErrNotFound),
@@ -71,7 +71,7 @@ func requestKey(r *web.Request) (string, error) {
 	if r.URL.RawPath != "" && path != r.URL.RawPath {
 		return "", shorturl.ErrInvalidURLKey
 	}
-	segment := path[strings.LastIndexByte(path, '/')+1:]
+	segment := routeParamSegment(path, r.Route().URI, "shortURLKey")
 	key := r.PathValue("shortURLKey")
 	if decoded, err := url.PathUnescape(segment); err != nil {
 		return "", shorturl.ErrInvalidURLKey
@@ -82,4 +82,19 @@ func requestKey(r *web.Request) (string, error) {
 		}
 	}
 	return shorturl.EncodeURLKey(key)
+}
+
+func routeParamSegment(escapedPath, routeURI, param string) string {
+	if routeURI != "" {
+		routeParts := strings.Split(strings.Trim(routeURI, "/"), "/")
+		pathParts := strings.Split(strings.Trim(escapedPath, "/"), "/")
+		placeholder := "{" + param + "}"
+		prefix := "{" + param + ":"
+		for i, part := range routeParts {
+			if (part == placeholder || strings.HasPrefix(part, prefix)) && i < len(pathParts) {
+				return pathParts[i]
+			}
+		}
+	}
+	return escapedPath[strings.LastIndexByte(escapedPath, '/')+1:]
 }

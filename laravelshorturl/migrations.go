@@ -29,6 +29,9 @@ func Migrations(connection ...string) []db.Migration {
 		{Name: "2019_12_22_015214_create_short_url_visits_table", Run: func(ctx context.Context) error {
 			return createVisits(databaseContext(ctx, name))
 		}},
+		{Name: "2026_12_14_000001_add_consumed_at_and_widen_default_short_url", Run: func(ctx context.Context) error {
+			return upgradeShortURLs(databaseContext(ctx, name))
+		}},
 	}
 }
 
@@ -74,9 +77,42 @@ func createShortURLs(ctx context.Context) error {
 		table.Boolean("track_device_type").Default(false)
 		table.Timestamp("activated_at").Nullable()
 		table.Timestamp("deactivated_at").Nullable()
-		table.Timestamp("consumed_at").Nullable()
 		table.Timestamps()
 	})
+}
+
+func upgradeShortURLs(ctx context.Context) error {
+	hasConsumedAt, err := schema.HasColumn(ctx, urlsTable, "consumed_at")
+	if err != nil {
+		return err
+	}
+	if err := schema.Alter(ctx, urlsTable, func(table *schema.Blueprint) {
+		table.Text("default_short_url").Change()
+		if !hasConsumedAt {
+			table.Timestamp("consumed_at").Nullable()
+		}
+	}); err != nil {
+		return err
+	}
+	// Backfill consumed_at for any already-visited single-use links (such as
+	// rows imported from PHP or an earlier schema) so visit retention cleanup
+	// cannot reopen them.
+	_, err = db.Exec(ctx, `
+		update short_urls
+		set consumed_at = (
+			select min(visited_at)
+			from short_url_visits
+			where short_url_visits.short_url_id = short_urls.id
+		)
+		where single_use = ?
+		  and consumed_at is null
+		  and exists (
+			select 1
+			from short_url_visits
+			where short_url_visits.short_url_id = short_urls.id
+		  )
+	`, true)
+	return err
 }
 
 func createVisits(ctx context.Context) error {

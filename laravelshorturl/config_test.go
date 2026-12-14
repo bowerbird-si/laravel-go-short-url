@@ -55,7 +55,7 @@ func TestEnvironmentConfigurationAndNamedConnection(t *testing.T) {
 	}
 
 	selected := db.Connection(ctx, "links")
-	if count, err := db.Table("migrations").Count(selected); err != nil || count != 2 {
+	if count, err := db.Table("migrations").Count(selected); err != nil || count != 3 {
 		t.Fatalf("migrations on named database = %d, %v", count, err)
 	}
 	link := makeLink(t, ctx, "named", "http://example.com", nil)

@@ -103,7 +103,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-short-url/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-59 tests · 85 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+61 tests · 85 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

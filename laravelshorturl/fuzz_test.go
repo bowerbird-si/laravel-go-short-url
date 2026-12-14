@@ -26,7 +26,9 @@ func FuzzRequestKey(f *testing.F) {
 			Path: "/short/" + decodedPath, RawPath: "/short/" + segment,
 		}}
 		request.SetPathValue("shortURLKey", decodedPath)
-		key, err := requestKey(&web.Request{Request: request})
+		webReq := web.NewRequest(request)
+		webReq.SetRoute(web.Route{URI: "/short/{shortURLKey}"})
+		key, err := requestKey(webReq)
 		if err != nil {
 			return
 		}

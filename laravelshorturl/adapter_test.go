@@ -83,7 +83,7 @@ func TestMigrations(t *testing.T) {
 	conn := sqliteDB(t, ":memory:")
 	ctx := conn.Context(t.Context())
 	migrator := db.Migrator{DB: conn, Migrations: laravelshorturl.Migrations("standalone")}
-	for _, want := range []int{2, 0} {
+	for _, want := range []int{3, 0} {
 		if ran, err := migrator.Migrate(ctx); ran != want || err != nil {
 			t.Fatalf("migrate = %d, %v; want %d", ran, err, want)
 		}
@@ -93,7 +93,7 @@ func TestMigrations(t *testing.T) {
 			"id", "destination_url", "url_key", "default_short_url", "single_use", "forward_query_params", "track_visits",
 			"redirect_status_code", "track_ip_address", "track_operating_system", "track_operating_system_version",
 			"track_browser", "track_browser_version", "track_referer_url", "track_device_type", "activated_at",
-			"deactivated_at", "consumed_at", "created_at", "updated_at",
+			"deactivated_at", "created_at", "updated_at", "consumed_at",
 		},
 		"short_url_visits": {
 			"id", "short_url_id", "ip_address", "operating_system", "operating_system_version", "browser",
@@ -285,34 +285,119 @@ func TestSingleUseClaimSurvivesVisitCleanup(t *testing.T) {
 	buildVisit := func(_ *shorturl.ShortURL, now time.Time) (*shorturl.ShortURLVisit, error) {
 		return &shorturl.ShortURLVisit{VisitedAt: now}, nil
 	}
-	visits := db.Table("short_url_visits").Where("short_url_id", "=", link.ID)
-	// Imported links may have a visit without a consumption timestamp.
-	if err := visits.Insert(ctx, db.Values{"short_url_id": link.ID, "visited_at": now}); err != nil {
+	// Fresh single-use link records consumed_at atomically and survives visit cleanup.
+	fresh := &shorturl.ShortURL{URLKey: "fresh-single", DestinationURL: destination, SingleUse: true}
+	if err := store.Create(ctx, fresh); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, time.Now, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
-		t.Fatalf("claim with legacy visit = %v", err)
-	}
-	if _, err := visits.Delete(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, func() time.Time { return now }, buildVisit); err != nil {
+	if _, _, err := store.ClaimAndRecordVisit(ctx, fresh.URLKey, func() time.Time { return now }, buildVisit); err != nil {
 		t.Fatal(err)
 	}
 	const update = `update "short_urls" set "consumed_at" = ? where "id" = ? and "consumed_at" is null`
 	if !slices.Contains(queries, update) {
 		t.Fatalf("missing conditional update %q in %v", update, queries)
 	}
-	row, err := db.Table("short_urls").Where("id", "=", link.ID).First[struct{ ConsumedAt *time.Time }](ctx)
-	if err != nil || row.ConsumedAt == nil || !row.ConsumedAt.Equal(now) {
-		t.Fatalf("consumed_at = %v, %v", row.ConsumedAt, err)
+	freshRow, err := db.Table("short_urls").Where("id", "=", fresh.ID).First[struct{ ConsumedAt *time.Time }](ctx)
+	if err != nil || freshRow.ConsumedAt == nil || !freshRow.ConsumedAt.Equal(now) {
+		t.Fatalf("consumed_at = %v, %v", freshRow.ConsumedAt, err)
+	}
+	if _, err := db.Table("short_url_visits").Where("short_url_id", "=", fresh.ID).Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimAndRecordVisit(ctx, fresh.URLKey, time.Now, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
+		t.Fatalf("claim after visit cleanup = %v", err)
+	}
+
+	// Imported link with a legacy visit and NULL consumed_at persists consumed_at
+	// on first rejected claim so subsequent visit cleanup cannot reopen it.
+	visits := db.Table("short_url_visits").Where("short_url_id", "=", link.ID)
+	if err := visits.Insert(ctx, db.Values{"short_url_id": link.ID, "visited_at": now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, func() time.Time { return now }, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
+		t.Fatalf("claim with legacy visit = %v", err)
 	}
 	if _, err := visits.Delete(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.ClaimAndRecordVisit(ctx, link.URLKey, time.Now, buildVisit); !errors.Is(err, shorturl.ErrSingleUseExhausted) {
-		t.Fatalf("claim after visit cleanup = %v", err)
+		t.Fatalf("legacy claim after visit cleanup = %v; want ErrSingleUseExhausted", err)
 	}
+}
+
+func TestUpgradeMigrationBackfillsLegacyConsumedAt(t *testing.T) {
+	conn := sqliteDB(t, ":memory:")
+	ctx := conn.Context(t.Context())
+	all := laravelshorturl.Migrations()
+	// Run only the original two migrations (matching PHP / pre-upgrade schema).
+	if ran, err := (db.Migrator{DB: conn, Migrations: all[:2]}).Migrate(ctx); ran != 2 || err != nil {
+		t.Fatalf("initial migrate = %d, %v", ran, err)
+	}
+	visitedAt := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	id, err := db.Table("short_urls").InsertGetID(ctx, db.Values{
+		"destination_url":   destination,
+		"url_key":           "legacy-one",
+		"default_short_url": "https://example.test/short/legacy-one",
+		"single_use":        true,
+		"track_visits":      false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table("short_url_visits").Insert(ctx, db.Values{
+		"short_url_id": id,
+		"visited_at":   visitedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply the upgrade migration and verify consumed_at is added and backfilled.
+	if ran, err := (db.Migrator{DB: conn, Migrations: all}).Migrate(ctx); ran != 1 || err != nil {
+		t.Fatalf("upgrade migrate = %d, %v", ran, err)
+	}
+	row, err := db.Table("short_urls").Where("id", "=", id).First[struct{ ConsumedAt *time.Time }](ctx)
+	if err != nil || row.ConsumedAt == nil || !row.ConsumedAt.Equal(visitedAt) {
+		t.Fatalf("backfilled consumed_at = %v, %v; want %v", row.ConsumedAt, err, visitedAt)
+	}
+	// Deleting visits after migration must keep the single-use link exhausted.
+	if _, err := db.Table("short_url_visits").Where("short_url_id", "=", id).Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &laravelshorturl.DBStore{}
+	_, _, err = store.ClaimAndRecordVisit(ctx, "legacy-one", time.Now, func(_ *shorturl.ShortURL, now time.Time) (*shorturl.ShortURLVisit, error) {
+		return &shorturl.ShortURLVisit{VisitedAt: now}, nil
+	})
+	if !errors.Is(err, shorturl.ErrSingleUseExhausted) {
+		t.Fatalf("post-upgrade claim after cleanup = %v; want ErrSingleUseExhausted", err)
+	}
+}
+
+func TestCustomRouteMiddleSegmentEncodedKeys(t *testing.T) {
+	options := appOptions(t)
+	options.Packages = []laravel.Package{laravelshorturl.New(func(cfg *laravelshorturl.Config) {
+		cfg.DisableDefaultRoute = true
+	})}
+	options.Routes.Bare = func(route *routing.Router, _ *config.Config) {
+		route.Get("/custom/{shortURLKey}/visit", laravelshorturl.Handler).Name("short-url.custom")
+	}
+	client := laraveltest.New(t, options)
+	client.Command("migrate").AssertSuccessful()
+	ctx := client.Context()
+
+	makeLink(t, ctx, "two words", "https://example.com/space", nil)
+	makeLink(t, ctx, "two+words", "https://example.com/plus", nil)
+	makeLink(t, ctx, "a~b", "https://example.com/tilde", nil)
+
+	httpClient := client.WithoutRedirects()
+	httpClient.Get("/custom/two+words/visit").
+		AssertStatus(http.StatusMovedPermanently).
+		AssertHeader("Location", "https://example.com/space")
+	httpClient.Get("/custom/two%2Bwords/visit").
+		AssertStatus(http.StatusMovedPermanently).
+		AssertHeader("Location", "https://example.com/plus")
+	httpClient.Get("/custom/a%7Eb/visit").
+		AssertStatus(http.StatusMovedPermanently).
+		AssertHeader("Location", "https://example.com/tilde")
 }
 
 func TestDBStoreChecksTimeAfterLock(t *testing.T) {
