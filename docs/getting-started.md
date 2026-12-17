@@ -5,7 +5,7 @@ Install `laravel-go-short-url`, register the Laravel for Go package, run its dat
 ## Prerequisites
 
 - Go 1.27 or newer.
-- A Laravel for Go (`go.laravel.com` v0.3.0) application with a configured database driver (`sqlite`, `postgres`, or `mysql`) when using `laravelshorturl`.
+- A Laravel for Go (`go.laravel.com` v0.4.0) application with a configured database driver (`sqlite`, `postgres`, or `mysql`) when using `laravelshorturl`.
 - No database or framework dependency is required if you only import the root `shorturl` core package.
 
 ## Install
